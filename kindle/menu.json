@@ -1,32 +1,38 @@
 {
   "items": [
     {
-      "name": "立即联网更新今天",
+      "name": "立即联网更新今天 (含天气)",
       "priority": 1,
       "action": "bin/update_now.sh",
       "exitmenu": true
     },
     {
-      "name": "启动每日自动更新",
+      "name": "立即换离线精选 (免Wi-Fi)",
       "priority": 2,
+      "action": "bin/offline_now.sh",
+      "exitmenu": true
+    },
+    {
+      "name": "启动每日自动更新",
+      "priority": 3,
       "action": "bin/worker.sh start",
       "exitmenu": true
     },
     {
       "name": "停止每日自动更新",
-      "priority": 3,
+      "priority": 4,
       "action": "bin/worker.sh stop",
       "exitmenu": true
     },
     {
       "name": "恢复自动锁屏 (关防休眠)",
-      "priority": 4,
+      "priority": 5,
       "action": "bin/allow_sleep.sh",
       "exitmenu": true
     },
     {
       "name": "还原官方屏保并停止",
-      "priority": 5,
+      "priority": 6,
       "action": "bin/restore.sh",
       "exitmenu": true
     }

@@ -3,3 +3,6 @@ __pycache__/
 .DS_Store
 fonts/*.ttf
 *.miora
+
+.mock_kc_test/
+data/top50_png/
