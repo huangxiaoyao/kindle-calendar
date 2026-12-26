@@ -2,7 +2,7 @@
 
 # 图片固定下载地址（当前选 GitHub Pages；*.github.io 国内直连一般可用）
 # deploy_to_kindle.bat 部署时可确认或修改这一行
-IMAGE_URL="https://huangweiqin.github.io/kindle-calendar/today.png"
+IMAGE_URL="https://huangxiaoyao.github.io/kindle-calendar/today.png"
 
 # 北京时间几点之后才允许自动联网更新（避免半夜拉昨天的缓存）
 DAILY_START_HOUR=6
