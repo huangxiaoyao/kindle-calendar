@@ -97,8 +97,8 @@ def http_get(url, headers=None, timeout=15):
 def load_year_items(year):
     cache_path = os.path.join(DATA_DIR, f"year_{year}.json")
     urls = [
-        f"https://raw.githubusercontent.com/yes1am/douban-movie-calendar/master/douban-movie-calendar-{year}.json",
         f"https://yes1am.github.io/douban-movie-calendar/douban-movie-calendar-{year}.json",
+        f"https://raw.githubusercontent.com/yes1am/douban-movie-calendar/master/douban-movie-calendar-{year}.json",
     ]
     for u in urls:
         try:
