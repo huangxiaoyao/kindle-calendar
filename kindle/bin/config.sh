@@ -1,8 +1,8 @@
 # 豆瓣电影日历锁屏配置（保存时务必保持 UTF-8 + LF 换行）
 
-# 图片固定下载地址（默认走国内极狐 GitLab 原图接口，极快、不缓存旧图）
-# deploy_to_kindle.bat 部署时会引导你输入极狐用户名并自动替换下面这行
-IMAGE_URL="https://jihulab.com/api/v4/projects/YOUR_JIHULAB_USER%2Fkindle-calendar/repository/files/today.png/raw?ref=image"
+# 图片固定下载地址（当前选 GitHub Pages；*.github.io 国内直连一般可用）
+# deploy_to_kindle.bat 部署时可确认或修改这一行
+IMAGE_URL="https://huangweiqin.github.io/kindle-calendar/today.png"
 
 # 北京时间几点之后才允许自动联网更新（避免半夜拉昨天的缓存）
 DAILY_START_HOUR=6
