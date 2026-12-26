@@ -1,0 +1,27 @@
+stages:
+  - generate
+
+generate_image:
+  stage: generate
+  image: python:3.12
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq fonts-noto-cjk curl ca-certificates
+    - pip install -r requirements.txt
+  script:
+    - export WEATHER_CITY="${WEATHER_CITY:-佛山}" WEATHER_LAT="${WEATHER_LAT:-23.0218}" WEATHER_LON="${WEATHER_LON:-113.1219}"
+    - python generate.py --city "$WEATHER_CITY" --lat "$WEATHER_LAT" --lon "$WEATHER_LON"
+    - mkdir -p /tmp/kc_out && cp docs/today.png docs/status.json /tmp/kc_out/
+    - git config user.name "jihulab-ci"
+    - git config user.email "ci@jihulab.local"
+    # 用独立的 image 分支只存当天最新图片（每次单提交覆盖，仓库历史不会越来越大）
+    - git checkout --orphan image_branch
+    - git rm -rf . || true
+    - cp /tmp/kc_out/today.png /tmp/kc_out/status.json .
+    - git add today.png status.json
+    - git commit -m "Daily Kindle calendar image [skip ci]"
+    - git push --force "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" HEAD:refs/heads/image
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
