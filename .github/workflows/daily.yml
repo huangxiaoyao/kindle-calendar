@@ -1,0 +1,72 @@
+name: Update Kindle Douban Calendar
+
+on:
+  schedule:
+    # UTC 16:20 = 北京时间次日 00:20 每天自动出图
+    - cron: "20 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kindle-calendar
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install CJK fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+          # 额外拉取开源霞鹜文楷（楷体感，OFL 开源协议可商用再分发）；失败则用系统 Noto Serif
+          python - <<'PY' || true
+          import json, os, urllib.request
+          os.makedirs("fonts", exist_ok=True)
+          req = urllib.request.Request(
+              "https://api.github.com/repos/lxgw/LxgwWenKai/releases/latest",
+              headers={"User-Agent": "kindle-calendar-builder"},
+          )
+          data = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+          for a in data.get("assets", []):
+              if a.get("name") == "LXGWWenKai-Regular.ttf":
+                  open("fonts/LXGWWenKai-Regular.ttf", "wb").write(urllib.request.urlopen(a["browser_download_url"], timeout=90).read())
+                  print("Downloaded LXGWWenKai-Regular.ttf")
+                  break
+          PY
+
+      - name: Generate 600x800 8-bit grayscale screensaver
+        env:
+          WEATHER_CITY: ${{ vars.WEATHER_CITY || '佛山' }}
+          WEATHER_LAT: ${{ vars.WEATHER_LAT || '23.0218' }}
+          WEATHER_LON: ${{ vars.WEATHER_LON || '113.1219' }}
+        run: |
+          python generate.py --city "$WEATHER_CITY" --lat "$WEATHER_LAT" --lon "$WEATHER_LON"
+
+      - name: Commit output to docs/ for GitHub Pages
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/today.png docs/status.json data/year_*.json data/weather_cache.json data/posters || true
+          if git diff --cached --quiet; then
+            echo "No image change, still updating keep-alive marker"
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > docs/last_run.txt
+            git add docs/last_run.txt
+          fi
+          git commit -m "Daily calendar update $(date -u +%Y-%m-%d)"
+          git push
