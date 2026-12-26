@@ -311,6 +311,14 @@ def fetch_weather(lat, lon, city, target_date=None):
     cloud_noon = clouds[12] if len(clouds) > 12 and clouds[12] is not None else data["current"]["cloud_cover"]
     cloud_noon = int(cloud_noon or 0)
     label, icon = WMO_MAP.get(int(code), ("晴", "sun"))
+    # 非降水天气时统一以云量判定晴/多云/阴，避免文字、图标与云量百分比矛盾
+    if int(code) < 51:
+        if cloud_noon < 25:
+            label, icon = "晴", "sun"
+        elif cloud_noon < 70:
+            label, icon = "多云", "cloud_sun"
+        else:
+            label, icon = "阴", "cloud"
     sky = "晴" if cloud_noon < 25 else ("多云" if cloud_noon < 70 else "阴")
     if stale:
         city = city + "(缓存)"
