@@ -1,6 +1,9 @@
 #!/bin/sh
 # 公共函数库（Kindle busybox ash 兼容，必须 LF 换行）
 
+PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-/usr/bin:/bin}"
+export PATH
+
 EXT_DIR="/mnt/us/extensions/kindle-calendar"
 DATA_DIR="/mnt/us/kindle-calendar"
 BACKUP_DIR="$DATA_DIR/orig_backup"
@@ -69,9 +72,9 @@ apply_screensaver() {
         log_msg "original screensavers backed up to $BACKUP_DIR"
     fi
 
-    case "$SS_DIR" in
-        /usr/*) mntroot rw >/dev/null 2>&1 || mount -o remount,rw / >/dev/null 2>&1 || true ;;
-    esac
+    if [ "$SS_DIR" != "${SS_DIR#/usr/}" ]; then
+        /usr/sbin/mntroot rw >/dev/null 2>&1 || mntroot rw >/dev/null 2>&1 || mount -o remount,rw / >/dev/null 2>&1 || true
+    fi
 
     CNT=0
     for f in "$SS_DIR"/bg_ss*.png; do
@@ -80,9 +83,9 @@ apply_screensaver() {
     done
     sync
 
-    case "$SS_DIR" in
-        /usr/*) mntroot ro >/dev/null 2>&1 || mount -o remount,ro / >/dev/null 2>&1 || true ;;
-    esac
+    if [ "$SS_DIR" != "${SS_DIR#/usr/}" ]; then
+        /usr/sbin/mntroot ro >/dev/null 2>&1 || mntroot ro >/dev/null 2>&1 || mount -o remount,ro / >/dev/null 2>&1 || true
+    fi
 
     cp "$SRC" "$DATA_DIR/today.png" 2>/dev/null || true
     log_msg "applied screensaver to $CNT files in $SS_DIR"

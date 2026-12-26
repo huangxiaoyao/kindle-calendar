@@ -59,12 +59,12 @@ case "${1:-start}" in
             exit 0
         fi
         # 写 crond 守护（每分钟检查一次，掉线自动拉起，重启后自启）
-        mntroot rw >/dev/null 2>&1 || true
+        /usr/sbin/mntroot rw >/dev/null 2>&1 || mntroot rw >/dev/null 2>&1 || true
         mkdir -p /etc/cron.d
         cat > "$CRON_FILE" <<EOF
 * * * * * root /bin/sh $EXT_DIR/bin/worker.sh keeper >/dev/null 2>&1
 EOF
-        mntroot ro >/dev/null 2>&1 || true
+        /usr/sbin/mntroot ro >/dev/null 2>&1 || mntroot ro >/dev/null 2>&1 || true
         # 启动后台进程（子 shell 包裹脱离 KUAL 父进程）
         ( sh "$EXT_DIR/bin/worker.sh" run >/dev/null 2>&1 & )
         log_msg "start requested"
@@ -80,9 +80,9 @@ EOF
             kill "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null || true
         fi
         rm -f "$PID_FILE"
-        mntroot rw >/dev/null 2>&1 || true
+        /usr/sbin/mntroot rw >/dev/null 2>&1 || mntroot rw >/dev/null 2>&1 || true
         rm -f "$CRON_FILE"
-        mntroot ro >/dev/null 2>&1 || true
+        /usr/sbin/mntroot ro >/dev/null 2>&1 || mntroot ro >/dev/null 2>&1 || true
         log_msg "worker stopped by user"
         ;;
 esac
