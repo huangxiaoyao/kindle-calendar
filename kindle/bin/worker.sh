@@ -93,6 +93,54 @@ run_loop() {
     log_msg "worker exited"
 }
 
+# 计算下一次 RTC 唤醒应隔多少秒（北京时间）：
+# - 今天在线图已成功更新 -> 直接睡到明天 00:05（换离线卡）或明天 06:02（拉在线图），白天不再无谓醒来
+# - 今天还没更新且未到 06:02 -> 睡到 00:05（如果还没换离线卡）或 06:02
+# - 今天已过 06:02 仍未更新 -> 按失败限流间隔唤醒重试（开着 Wi-Fi 15 分钟 / 偷开失败 2 小时）
+next_wake_delay() {
+    TODAY=$(bj_date)
+    LAST_OK=$(cat "$DATA_DIR/last_success_date" 2>/dev/null | tr -d '\r\n ')
+    LAST_OFF=$(cat "$DATA_DIR/last_offline_date" 2>/dev/null | tr -d '\r\n ')
+    NOW_SOD=$(( ( $(date +%s) + 28800 ) % 86400 ))
+    START_SOD=$(( ${DAILY_START_HOUR:-6} * 3600 + 120 ))
+    OFF_SOD=300
+    NEXT_DAY_START=$(( 86400 + START_SOD ))
+
+    if [ "$LAST_OK" = "$TODAY" ]; then
+        if [ "$NOW_SOD" -lt "$OFF_SOD" ] && [ "$LAST_OFF" != "$TODAY" ]; then
+            echo $(( OFF_SOD - NOW_SOD ))
+        else
+            echo $(( NEXT_DAY_START - NOW_SOD ))
+        fi
+        return
+    fi
+
+    if [ "$NOW_SOD" -lt "$START_SOD" ]; then
+        if [ "$LAST_OFF" != "$TODAY" ] && [ "$NOW_SOD" -lt "$OFF_SOD" ]; then
+            echo $(( OFF_SOD - NOW_SOD ))
+        else
+            echo $(( START_SOD - NOW_SOD ))
+        fi
+        return
+    fi
+
+    FAIL_TS=$(cat "$DATA_DIR/last_fail_ts" 2>/dev/null | tr -d '\r\n ')
+    case "$FAIL_TS" in ''|*[!0-9]*) FAIL_TS=0 ;; esac
+    if [ "$FAIL_TS" -eq 0 ]; then
+        echo 60
+        return
+    fi
+    WAS_ON=$(cat "$DATA_DIR/last_fail_was_on" 2>/dev/null | tr -d '\r\n ')
+    if [ "$WAS_ON" = "1" ] || wifi_enabled; then
+        LIM="${RETRY_INTERVAL_ON_SEC:-900}"
+    else
+        LIM="${RETRY_INTERVAL_SEC:-7200}"
+    fi
+    REMAIN=$(( LIM - ( $(date +%s) - FAIL_TS ) ))
+    [ "$REMAIN" -lt 60 ] && REMAIN=60
+    echo "$REMAIN"
+}
+
 # 事件守护：只有在 readyToSuspend（设备即将休眠）时设置 rtcWakeup 才会被 powerd 保留
 wake_loop() {
     echo $$ > "$WAKE_PID_FILE"
@@ -111,8 +159,11 @@ wake_loop() {
             [ -f "$STOP_FLAG" ] && break
             case "$EV" in
                 *readyToSuspend*)
-                    lipc-set-prop -i com.lab126.powerd rtcWakeup "${WAKE_CHECK_INTERVAL:-3600}" >/dev/null 2>&1 || true
-                    log_msg "wake: readyToSuspend -> rtcWakeup=${WAKE_CHECK_INTERVAL:-3600}s"
+                    DELAY=$(next_wake_delay)
+                    case "$DELAY" in ''|*[!0-9]*) DELAY="${WAKE_CHECK_INTERVAL:-3600}" ;; esac
+                    [ "$DELAY" -lt 30 ] && DELAY=30
+                    lipc-set-prop -i com.lab126.powerd rtcWakeup "$DELAY" >/dev/null 2>&1 || true
+                    log_msg "wake: readyToSuspend -> rtcWakeup=${DELAY}s"
                     ;;
                 *wakeupFromSuspend*)
                     date +%s > "$DATA_DIR/last_wakeup_ts" 2>/dev/null || true

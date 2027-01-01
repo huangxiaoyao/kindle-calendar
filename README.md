@@ -262,6 +262,13 @@ kindle-calendar/
 2. **Wi-Fi 开关开着 ≠ 真的连上**：Kindle 休眠后会断开无线，唤醒后经常需要 `wpa_cli -i wlan0 reconnect` 或把 Wi-Fi 关开一次才能重连；旧版只检查了开关状态 `wirelessEnable=1` 就直接下载，自然超时失败。
 新版已改为：用 `lipc-wait-event` 监听 `readyToSuspend` 时设置 `rtcWakeup`、`wakeupFromSuspend` 唤醒后立即处理；下载前会检测真实链路（`/sys/class/net/wlan0/carrier` 或 `com.lab126.wifid cmState=CONNECTED`）并自动重连；轮询间隔也从 60 秒缩短到 5 秒。
 
+**Q3-2：更新完成后，它还每小时醒来吗？会不会费电？**
+不会无谓醒来。新版会按需设 RTC 闹钟（`wake: readyToSuspend -> rtcWakeup=...`）：
+- **今天已成功更新** → 直接睡到**明天 06:02**（期间仅凌晨 00:05 醒一次换离线 Top 50 卡，其余时间不醒）；
+- **今天还没更新且未到 06:02** → 睡到 00:05 / 06:02；
+- **过了 06:02 仍未成功** → 按失败限流间隔唤醒重试（Wi-Fi 原本开着 15 分钟；偷开失败 2 小时）。
+相比固定每小时醒 24 次，一天只需 1~2 次唤醒，大幅省电。
+
 **Q4：如何查看设备上的运行日志和状态？**
 用 USB 连电脑，打开 `E:\kindle-calendar\` 目录（即 Kindle 的 `/mnt/us/kindle-calendar/`）：
 - `worker.log`：详细运行日志（什么时候偷开了 Wi-Fi、下载尝试次数、离线换的是第几张、Wi-Fi 何时关回、`readyToSuspend` 设置闹钟等）。
