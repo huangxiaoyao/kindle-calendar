@@ -7,6 +7,7 @@ Kindle 8 (600x800) 豆瓣电影日历锁屏图生成器（云端 GitHub Actions 
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import math
 import os
@@ -16,6 +17,8 @@ import urllib.parse
 import urllib.request
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+Image.MAX_IMAGE_PIXELS = 200_000_000
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
@@ -197,6 +200,9 @@ def parse_entry(item):
     body = re.sub(r"豆瓣用户\s*\S+", "", body)
     body = re.sub(r"[（(]\s*\d{4}\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}[^）)]*[）)]", " ", body)
     body = re.sub(r"^\s*(?:动画)?(?:导演|演员|编剧|作家|音乐人)[^\s“”\"]{0,20}\s*", "", body)
+    # 去掉「（《你的名字。》上映5周年）」这类档期/周年注脚
+    body = re.sub(r"[（(][^（）()]{0,40}?(?:上映|公映|首映|重映|引进)[^（）()]{0,8}周年[^（）()]*[）)]", " ", body)
+    body = re.sub(r"[（(][^（）()]{0,30}?周年[）)]", " ", body)
 
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     cn_lines = [ln for ln in lines if has_cjk(ln)]
@@ -242,37 +248,166 @@ def parse_entry(item):
     return title_cn, title_en, quote, holiday, rating
 
 
-def fetch_poster(item):
+POSTER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Referer": "https://movie.douban.com/",
+}
+
+_POOL_CACHE = None
+
+
+def _load_pool():
+    global _POOL_CACHE
+    if _POOL_CACHE is None:
+        path = os.path.join(DATA_DIR, "calendar_pool.json")
+        try:
+            _POOL_CACHE = json.load(open(path, encoding="utf-8"))
+        except Exception:
+            _POOL_CACHE = []
+    return _POOL_CACHE
+
+
+def _image_ok(data):
+    if not data or len(data) < 3000:
+        return False
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        return im.width >= 80 and im.height >= 100
+    except Exception:
+        return False
+
+
+def _upgrade_poster_url(url):
+    """豆瓣海报小图升级为大图（l_ratio_poster），失败时仍会回退原图。"""
+    for small in ("s_ratio_poster", "m_ratio_poster"):
+        if small in url:
+            return url.replace(small, "l_ratio_poster")
+    return url
+
+
+def _download_poster(url):
+    """下载并校验一张候选海报：升级大图 → 原图直连 → weserv 代理。"""
+    urls = []
+    up = _upgrade_poster_url(url)
+    if up != url:
+        urls.append(up)
+    urls.append(url)
+    for u in urls:
+        try:
+            data = http_get(u, headers=POSTER_HEADERS, timeout=20)
+            if _image_ok(data):
+                return data
+            print(f"[warn] poster not an image: {u}", file=sys.stderr)
+        except Exception as e:
+            print(f"[warn] direct poster failed: {u} -> {e}", file=sys.stderr)
+    try:
+        prox = "https://images.weserv.nl/?url=" + urllib.parse.quote(up, safe="")
+        data = http_get(prox, timeout=25)
+        if _image_ok(data):
+            return data
+    except Exception as e:
+        print(f"[warn] proxy poster failed: {url} -> {e}", file=sys.stderr)
+    return None
+
+
+def _pool_alternates(item):
+    """同一部电影在豆瓣库里的其他海报地址（旧海报失效时经常还能找到可用图）。"""
+    link = (item.get("link") or "").strip()
+    title = str(item.get("title", "")).strip()
+    cur = (item.get("image") or "").strip()
+    out = []
+    for it in _load_pool():
+        if it is item:
+            continue
+        same_link = bool(link) and (it.get("link") or "").strip() == link
+        same_title = bool(title) and str(it.get("title", "")).strip() == title
+        if not (same_link or same_title):
+            continue
+        u = (it.get("image") or "").strip()
+        if u and u != cur and u not in out:
+            out.append(u)
+    return out
+
+
+def _imdb_poster_urls(title_cn, title_en):
+    """IMDb 搜索建议接口兜底（m.media-amazon.com 可直连）。"""
+    queries = []
+    for q in (title_cn, title_en):
+        q = re.sub(r"[。！？!?，,]+$", "", (q or "").strip())
+        if q and q not in queries:
+            queries.append(q)
+    for q in queries[:2]:
+        try:
+            api = ("https://v3.sg.media-imdb.com/suggestion/x/"
+                   + urllib.parse.quote(q, safe="") + ".json")
+            res = json.loads(http_get(api, headers={"User-Agent": POSTER_HEADERS["User-Agent"]},
+                                      timeout=12).decode("utf-8"))
+        except Exception as e:
+            print(f"[warn] imdb suggestion failed: {q} -> {e}", file=sys.stderr)
+            continue
+        for d in (res.get("d") or [])[:3]:
+            img = (d.get("i") or {}).get("imageUrl")
+            if img:
+                return [img]
+    return []
+
+
+def fetch_poster(item, title_cn="", title_en=""):
     os.makedirs(POSTER_DIR, exist_ok=True)
-    url = item.get("image", "")
+    url = (item.get("image") or "").strip()
     key = hashlib.md5((url or item.get("link", "")).encode("utf-8")).hexdigest()
     cache_file = os.path.join(POSTER_DIR, f"{key}.jpg")
-    if not os.path.isfile(cache_file):
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://movie.douban.com/",
-        }
-        data = None
-        if url:
-            try:
-                data = http_get(url, headers=headers, timeout=20)
-            except Exception as e:
-                print(f"[warn] direct poster failed: {e}", file=sys.stderr)
-        if not data and url:
-            try:
-                prox = "https://images.weserv.nl/?url=" + urllib.parse.quote(url, safe="")
-                data = http_get(prox, timeout=25)
-            except Exception as e:
-                print(f"[warn] proxy poster failed: {e}", file=sys.stderr)
-        if data:
-            open(cache_file, "wb").write(data)
     if os.path.isfile(cache_file):
-        return ImageOps.autocontrast(Image.open(cache_file).convert("L"), cutoff=1)
+        try:
+            if _image_ok(open(cache_file, "rb").read()):
+                return ImageOps.autocontrast(Image.open(cache_file).convert("L"), cutoff=1)
+        except Exception:
+            pass
+        print(f"[warn] cached poster invalid, refetch: {cache_file}", file=sys.stderr)
+
+    data = None
+    if url:
+        data = _download_poster(url)
+    if not data:
+        for alt in _pool_alternates(item):
+            data = _download_poster(alt)
+            if data:
+                print(f"[info] poster fallback (pool): {alt}", file=sys.stderr)
+                break
+    if not data:
+        for alt in _imdb_poster_urls(title_cn or str(item.get("title", "")), title_en):
+            data = _download_poster(alt)
+            if data:
+                print(f"[info] poster fallback (imdb): {alt}", file=sys.stderr)
+                break
+    if data:
+        try:
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            if im.width > 600:
+                im = im.resize((600, max(1, round(im.height * 600 / im.width))),
+                               Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=86)
+            open(cache_file, "wb").write(buf.getvalue())
+            data = buf.getvalue()
+        except Exception:
+            open(cache_file, "wb").write(data)
+        return ImageOps.autocontrast(Image.open(io.BytesIO(data)).convert("L"), cutoff=1)
+
     # 海报彻底失败时的占位图
     ph = Image.new("L", (400, 380), 235)
     ImageDraw.Draw(ph).rectangle((0, 0, 399, 379), outline=100, width=2)
     return ph
+
+
+def sky_from_cloud(cloud):
+    if cloud < 25:
+        return "晴", "sun"
+    if cloud < 70:
+        return "多云", "cloud_sun"
+    return "阴", "cloud"
 
 
 def fetch_weather(lat, lon, city, target_date=None):
@@ -281,8 +416,10 @@ def fetch_weather(lat, lon, city, target_date=None):
     url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
         "&current=temperature_2m,relative_humidity_2m,weather_code,cloud_cover,apparent_temperature"
-        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-        f"&hourly=cloud_cover&timezone=Asia%2FShanghai&start_date={ds}&end_date={ds}"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,"
+        "precipitation_sum,cloud_cover_mean"
+        "&hourly=cloud_cover&timezone=Asia%2FShanghai"
+        f"&start_date={ds}&end_date={ds}"
     )
     data = None
     stale = False
@@ -290,7 +427,7 @@ def fetch_weather(lat, lon, city, target_date=None):
         data = json.loads(http_get(url, timeout=15).decode("utf-8"))
         os.makedirs(DATA_DIR, exist_ok=True)
         json.dump({"city": city, "fetched_at": dt.datetime.now(TZ_BJ).isoformat(), "data": data},
-                  open(cache_file, "w", encoding="utf-8"), ensure_ascii=False)
+                  open(cache_file, "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
     except Exception as e:
         print(f"[warn] weather fetch failed: {e}", file=sys.stderr)
         if os.path.isfile(cache_file):
@@ -299,31 +436,48 @@ def fetch_weather(lat, lon, city, target_date=None):
 
     if not data:
         return {"city": city, "label": "天气暂缺", "icon": "cloud", "tmin": "--", "tmax": "--",
-                "rain_p": "--", "cloud": 0, "sky": "未知"}
+                "rain_p": "--", "rain_mm": 0.0, "show_mm": False, "cloud": 0, "sky": "未知"}
+    return interpret_weather(data, city, stale=stale)
 
+
+def interpret_weather(data, city, stale=False):
+    """把 Open-Meteo 原始数据解释成卡片展示用的字段（纯函数，便于测试）。"""
     d = data["daily"]
-    code = d["weather_code"][0]
+    current = data.get("current", {})
+    code = int((d.get("weather_code") or [0])[0] or 0)
     tmax = round(d["temperature_2m_max"][0])
     tmin = round(d["temperature_2m_min"][0])
-    rain_p = d["precipitation_probability_max"][0]
-    rain_p = int(rain_p) if rain_p is not None else 0
-    clouds = data.get("hourly", {}).get("cloud_cover", [])
-    cloud_noon = clouds[12] if len(clouds) > 12 and clouds[12] is not None else data["current"]["cloud_cover"]
-    cloud_noon = int(cloud_noon or 0)
-    label, icon = WMO_MAP.get(int(code), ("晴", "sun"))
-    # 非降水天气时统一以云量判定晴/多云/阴，避免文字、图标与云量百分比矛盾
-    if int(code) < 51:
-        if cloud_noon < 25:
-            label, icon = "晴", "sun"
-        elif cloud_noon < 70:
-            label, icon = "多云", "cloud_sun"
-        else:
-            label, icon = "阴", "cloud"
-    sky = "晴" if cloud_noon < 25 else ("多云" if cloud_noon < 70 else "阴")
+    rain_ps = d.get("precipitation_probability_max") or [0]
+    rain_p = int(rain_ps[0]) if rain_ps and rain_ps[0] is not None else 0
+    rain_mms = d.get("precipitation_sum") or [0]
+    rain_mm = float((rain_mms[0] if rain_mms and rain_mms[0] is not None else 0) or 0)
+
+    # 阴晴度：取白天 08:00–18:00 的平均云量（比只看正午某一小时稳定），
+    # 缺失时退回日均 cloud_cover_mean，再退回实时 cloud_cover
+    hourly = data.get("hourly", {})
+    clouds = [c for c in (hourly.get("cloud_cover") or [])[:24] if c is not None]
+    day_clouds = clouds[8:19]
+    if day_clouds:
+        cloud = sum(day_clouds) / len(day_clouds)
+    elif d.get("cloud_cover_mean") and d["cloud_cover_mean"][0] is not None:
+        cloud = d["cloud_cover_mean"][0]
+    else:
+        cloud = current.get("cloud_cover") or 0
+    cloud = int(round(cloud))
+
+    # 只有确有降水可能/雨量时才采用降水天气文案（避免「毛毛雨 + 降水 0%」自相矛盾）
+    wet = code >= 51 and (rain_mm >= 0.5 or rain_p >= 30)
+    if wet:
+        label, icon = WMO_MAP.get(code, ("小雨", "rain"))
+    else:
+        label, icon = sky_from_cloud(cloud)
+    sky = sky_from_cloud(cloud)[0]
+    show_mm = rain_mm >= 0.1 and (wet or rain_mm >= 1.0)
     if stale:
         city = city + "(缓存)"
     return {"city": city, "label": label, "icon": icon, "tmin": tmin, "tmax": tmax,
-            "rain_p": rain_p, "cloud": cloud_noon, "sky": sky}
+            "rain_p": rain_p, "rain_mm": rain_mm, "show_mm": show_mm,
+            "cloud": cloud, "sky": sky}
 
 
 def wrap_cn(text, fnt, max_w, draw):
@@ -370,10 +524,19 @@ def draw_weather_bar(img, w):
     draw_weather_icon(dr, 68, y0 + 38, w["icon"], r=18)
 
     dr.text((106, y0 + 13), f"{w['city']} · {w['label']}", font=font_sans(22, True), fill=0)
-    dr.text((106, y0 + 45), f"{w['tmin']}° ~ {w['tmax']}°C   降水 {w['rain_p']}%",
-            font=font_sans(18), fill=40)
 
     bx, by, bw = 356, y0 + 15, 202
+    detail = f"{w['tmin']}° ~ {w['tmax']}°C   降水概率 {w['rain_p']}%"
+    if w.get("show_mm"):
+        detail += f" · {w['rain_mm']:.1f}mm"
+    left_max = bx - 106 - 8
+    f_d = font_sans(18)
+    for size in (18, 17, 16, 15):
+        f_d = font_sans(size)
+        if dr.textlength(detail, font=f_d) <= left_max:
+            break
+    dr.text((106, y0 + 45 + (18 - f_d.size) // 2), detail, font=f_d, fill=40)
+
     dr.text((bx, by - 4), f"阴晴度  云量 {w['cloud']}%", font=font_sans(18), fill=0)
     tx, ty = bx, by + 29
     dr.rounded_rectangle((tx, ty, tx + bw, ty + 12), radius=6, outline=0, width=2)
@@ -385,7 +548,7 @@ def draw_weather_bar(img, w):
 def render(target_date, city, lat, lon, out_path):
     item, source = select_movie(target_date)
     title_cn, title_en, quote, holiday, rating = parse_entry(item)
-    poster = fetch_poster(item)
+    poster = fetch_poster(item, title_cn, title_en)
     weather = fetch_weather(lat, lon, city, target_date)
 
     img = Image.new("L", (W, H), 255)
@@ -484,10 +647,12 @@ def render(target_date, city, lat, lon, out_path):
         "rating": rating,
         "source": source,
         "quote": quote,
-        "weather": f"{city} {weather['label']} {weather['tmin']}~{weather['tmax']}C cloud={weather['cloud']}%",
+        "weather": (f"{city} {weather['label']} {weather['tmin']}~{weather['tmax']}C "
+                    f"cloud={weather['cloud']}% rain={weather['rain_p']}% "
+                    f"{weather.get('rain_mm', 0):.1f}mm"),
         "updated_at": dt.datetime.now(TZ_BJ).isoformat(),
     }
-    json.dump(status, open(os.path.join(DOCS_DIR, "status.json"), "w", encoding="utf-8"),
+    json.dump(status, open(os.path.join(DOCS_DIR, "status.json"), "w", encoding="utf-8", newline="\n"),
               ensure_ascii=False, indent=2)
     print(json.dumps(status, ensure_ascii=False, indent=2))
 
