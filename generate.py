@@ -13,6 +13,8 @@ import math
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -287,24 +289,45 @@ def _upgrade_poster_url(url):
     return url
 
 
-def _download_poster(url):
-    """下载并校验一张候选海报：升级大图 → 原图直连 → weserv 代理。"""
+def _time_left(deadline, default):
+    if deadline is None:
+        return default
+    return min(default, deadline - time.time())
+
+
+def _download_poster(url, deadline=None):
+    """下载并校验一张候选海报：升级大图 → 原图直连 → weserv 代理。
+    受总时限 deadline（时间戳）约束；已确认 404 的图片 ID 不再浪费时间试代理。"""
     urls = []
     up = _upgrade_poster_url(url)
     if up != url:
         urls.append(up)
     urls.append(url)
+    all_404 = True
     for u in urls:
+        t = _time_left(deadline, 20)
+        if t <= 2:
+            return None
         try:
-            data = http_get(u, headers=POSTER_HEADERS, timeout=20)
+            data = http_get(u, headers=POSTER_HEADERS, timeout=t)
             if _image_ok(data):
                 return data
             print(f"[warn] poster not an image: {u}", file=sys.stderr)
-        except Exception as e:
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                all_404 = False
             print(f"[warn] direct poster failed: {u} -> {e}", file=sys.stderr)
+        except Exception as e:
+            all_404 = False
+            print(f"[warn] direct poster failed: {u} -> {e}", file=sys.stderr)
+    if all_404:
+        return None
+    t = _time_left(deadline, 20)
+    if t <= 2:
+        return None
     try:
         prox = "https://images.weserv.nl/?url=" + urllib.parse.quote(up, safe="")
-        data = http_get(prox, timeout=25)
+        data = http_get(prox, timeout=t)
         if _image_ok(data):
             return data
     except Exception as e:
@@ -368,17 +391,21 @@ def fetch_poster(item, title_cn="", title_en=""):
         print(f"[warn] cached poster invalid, refetch: {cache_file}", file=sys.stderr)
 
     data = None
+    deadline = time.time() + 90  # 海报兜底总时限，避免坏链接把整次出图拖太久
     if url:
-        data = _download_poster(url)
-    if not data:
-        for alt in _pool_alternates(item):
-            data = _download_poster(alt)
+        data = _download_poster(url, deadline)
+    if not data and time.time() < deadline:
+        alts = _pool_alternates(item)
+        if alts:
+            print(f"[info] pool alternates: {len(alts)}", file=sys.stderr)
+        for alt in alts[:3]:
+            data = _download_poster(alt, deadline)
             if data:
                 print(f"[info] poster fallback (pool): {alt}", file=sys.stderr)
                 break
-    if not data:
-        for alt in _imdb_poster_urls(title_cn or str(item.get("title", "")), title_en):
-            data = _download_poster(alt)
+    if not data and time.time() < deadline:
+        for alt in _imdb_poster_urls(title_cn or str(item.get("title", "")), title_en)[:1]:
+            data = _download_poster(alt, deadline)
             if data:
                 print(f"[info] poster fallback (imdb): {alt}", file=sys.stderr)
                 break
