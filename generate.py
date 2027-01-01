@@ -202,9 +202,6 @@ def parse_entry(item):
     body = re.sub(r"豆瓣用户\s*\S+", "", body)
     body = re.sub(r"[（(]\s*\d{4}\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}[^）)]*[）)]", " ", body)
     body = re.sub(r"^\s*(?:动画)?(?:导演|演员|编剧|作家|音乐人)[^\s“”\"]{0,20}\s*", "", body)
-    # 去掉「（《你的名字。》上映5周年）」这类档期/周年注脚
-    body = re.sub(r"[（(][^（）()]{0,40}?(?:上映|公映|首映|重映|引进)[^（）()]{0,8}周年[^（）()]*[）)]", " ", body)
-    body = re.sub(r"[（(][^（）()]{0,30}?周年[）)]", " ", body)
 
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     cn_lines = [ln for ln in lines if has_cjk(ln)]
