@@ -256,12 +256,19 @@ kindle-calendar/
 - 常见原因：家里 Wi-Fi 刚开还没连上路由器（脚本每次只等 6 秒，超时后 2 小时再试）、GitHub Pages 偶发网络波动。
 - 手动多点一次「立即联网更新今天」通常就能成功（手动点击不受 2 小时限流影响）。
 
-**Q3：如何查看设备上的运行日志和状态？**
+**Q3：Wi-Fi 明明开着，为什么有时一整天都没自动更新？**
+旧版脚本有两个叠加原因（2027-01-01 已修复）：
+1. **休眠后没被定时唤醒**：Kindle 的 `powerd` 只接受在进入休眠前瞬间（`readyToSuspend` 事件状态）通过 `lipc-set-prop -i com.lab126.powerd rtcWakeup <秒>` 设置的闹钟；在设备醒着时提前设置会被休眠前覆盖，导致锁屏休眠后后台脚本一直冻结，只有你亲自点亮屏幕才会继续跑。
+2. **Wi-Fi 开关开着 ≠ 真的连上**：Kindle 休眠后会断开无线，唤醒后经常需要 `wpa_cli -i wlan0 reconnect` 或把 Wi-Fi 关开一次才能重连；旧版只检查了开关状态 `wirelessEnable=1` 就直接下载，自然超时失败。
+新版已改为：用 `lipc-wait-event` 监听 `readyToSuspend` 时设置 `rtcWakeup`、`wakeupFromSuspend` 唤醒后立即处理；下载前会检测真实链路（`/sys/class/net/wlan0/carrier` 或 `com.lab126.wifid cmState=CONNECTED`）并自动重连；轮询间隔也从 60 秒缩短到 5 秒。
+
+**Q4：如何查看设备上的运行日志和状态？**
 用 USB 连电脑，打开 `E:\kindle-calendar\` 目录（即 Kindle 的 `/mnt/us/kindle-calendar/`）：
-- `worker.log`：详细运行日志（什么时候偷开了 Wi-Fi、下载尝试次数、离线换的是第几张、Wi-Fi 何时关回）。
+- `worker.log`：详细运行日志（什么时候偷开了 Wi-Fi、下载尝试次数、离线换的是第几张、Wi-Fi 何时关回、`readyToSuspend` 设置闹钟等）。
 - `last_success_date`：最后一次成功换上「在线当日图」的日期（如 `2026-12-26`）。
 - `last_offline_date`：最后一次换「离线 Top 50 卡」的日期。
-- `last_fail_ts`：最后一次在线失败的 Unix 时间戳，用于 2 小时重试限流。
+- `last_fail_ts`：最后一次在线失败的 Unix 时间戳，用于重试限流（偷开失败间隔 2 小时；Wi-Fi 原本开着时仅 15 分钟）。
+- `last_wakeup_ts`：最近一次被 `wakeupFromSuspend` 事件唤醒的时间戳。
 
 **Q4：老 Kindle HTTPS 证书过期导致下载失败？**
 脚本下载统一使用 `curl -k` 和 `wget --no-check-certificate` 跳过证书校验，并在联网时尝试 `ntpdate` 校时，已在 5.16 固件 K8 上实测通过。

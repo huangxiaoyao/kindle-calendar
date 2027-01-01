@@ -12,8 +12,11 @@ DAILY_START_HOUR=6
 # 偷开 Wi-Fi 拉完后是否保持开启：0=关回原状（推荐省电），1=保持开
 KEEP_WIFI=0
 
-# 在线拉取失败后，多久（秒）才允许再次偷开 Wi-Fi 重试（默认 2 小时）
+# 在线拉取失败后，多久（秒）才允许再次「偷开 Wi-Fi」重试（默认 2 小时，省电）
 RETRY_INTERVAL_SEC=7200
+
+# Wi-Fi 原本就开着（不用偷开、不额外耗电）时，失败后多久（秒）即可重试（默认 15 分钟）
+RETRY_INTERVAL_ON_SEC=900
 
 # 休眠时每隔多少秒 RTC 自醒检查一次日期
 WAKE_CHECK_INTERVAL=3600

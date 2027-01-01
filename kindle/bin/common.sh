@@ -50,6 +50,42 @@ set_wifi() {
     fi
 }
 
+# Wi-Fi 是否真的已连上路由器（开关开着不代表连上了！休眠唤醒后经常假连接）
+wifi_connected() {
+    C=$(cat /sys/class/net/wlan0/carrier 2>/dev/null | tr -d '\r\n ')
+    [ "$C" = "1" ] && return 0
+    if command -v lipc-get-prop >/dev/null 2>&1; then
+        S=$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null | tr -d '\r\n ')
+        [ "$S" = "CONNECTED" ] && return 0
+    fi
+    return 1
+}
+
+# 等待真正连上 Wi-Fi，最多 $1 秒
+wait_wifi_connected() {
+    MAX="${1:-20}"
+    WAITED=0
+    while [ "$WAITED" -lt "$MAX" ]; do
+        wifi_connected && return 0
+        sleep 2
+        WAITED=$((WAITED + 2))
+    done
+    wifi_connected
+}
+
+# 让 Wi-Fi 真正恢复连接：先 wpa_cli reconnect，不行再关开一次（最终保持开启）
+wifi_reconnect() {
+    if command -v wpa_cli >/dev/null 2>&1; then
+        wpa_cli -i wlan0 reconnect >/dev/null 2>&1 || true
+    fi
+    wait_wifi_connected 10 && return 0
+    log_msg "wpa_cli reconnect failed, toggling Wi-Fi off/on..."
+    set_wifi 0
+    sleep 3
+    set_wifi 1
+    wait_wifi_connected 20
+}
+
 # 检查文件是否为 PNG 且大小合理（>10KB）
 is_valid_png() {
     [ -f "$1" ] || return 1
@@ -90,6 +126,22 @@ apply_screensaver() {
     cp "$SRC" "$DATA_DIR/today.png" 2>/dev/null || true
     log_msg "applied screensaver ($1) to $CNT files in $SS_DIR"
     [ "$CNT" -gt 0 ]
+}
+
+# 若设备此时处于屏保/休眠态（如被 RTC 闹钟唤醒后在后台更新），用 eips 全刷让新图立即显示
+# 用户主动使用设备（state=Active）时绝不抢屏
+refresh_screen_if_asleep() {
+    SRC="$1"
+    ST=$(lipc-get-prop com.lab126.powerd state 2>/dev/null | tr -d '\r\n ')
+    case "$ST" in
+        screenSaver|suspended|readyToSuspend)
+            if command -v eips >/dev/null 2>&1; then
+                eips -f -c >/dev/null 2>&1 || true
+                eips -f -g "$SRC" >/dev/null 2>&1 || true
+                log_msg "screen refreshed via eips (powerd state=$ST)"
+            fi
+            ;;
+    esac
 }
 
 # 找到可用的离线 Top50 目录（优先 /mnt/us/kindle-calendar/top50）
@@ -192,7 +244,8 @@ ensure_offline_pool() {
     return 1
 }
 
-# 联网拉取「今日日期+实时天气」图。无论成败，脚本自己开的 Wi-Fi 都会关回。
+# 联网拉取「今日日期+实时天气」图。
+# 规则：原本 Wi-Fi 关着 -> 偷开，结束后（无论成败）关回；原本开着 -> 结束后保持开着。
 do_download() {
     [ -z "$IMAGE_URL" ] && { log_msg "ERR: IMAGE_URL empty"; return 1; }
     case "$IMAGE_URL" in
@@ -201,28 +254,51 @@ do_download() {
 
     WAS_ON=0
     wifi_enabled && WAS_ON=1
+
     if [ "$WAS_ON" = "0" ]; then
         log_msg "stealth Wi-Fi ON..."
         set_wifi 1
-        sleep 6
+        wait_wifi_connected 25 || log_msg "warn: Wi-Fi not connected yet after 25s"
+    else
+        # 开关开着不等于真连上：休眠唤醒后常见「开关是开但链路已断」，需要主动重连
+        if wifi_connected; then
+            log_msg "Wi-Fi already ON and connected"
+        else
+            log_msg "Wi-Fi switch is ON but link is down, reconnecting..."
+            wifi_reconnect || true
+        fi
     fi
 
-    # 老固件时间不准会导致 HTTPS 异常，顺手校时（失败忽略）
-    command -v ntpdate >/dev/null 2>&1 && ntpdate -u pool.ntp.org >/dev/null 2>&1 || true
+    # 老固件时间不准会导致 HTTPS 异常，顺手校时；后台跑最多等 8 秒，避免 ntpdate 卡死主流程
+    if command -v ntpdate >/dev/null 2>&1; then
+        ntpdate -u pool.ntp.org >/dev/null 2>&1 &
+        NTP_PID=$!
+        NTP_WAIT=0
+        while kill -0 "$NTP_PID" 2>/dev/null && [ "$NTP_WAIT" -lt 8 ]; do
+            sleep 1
+            NTP_WAIT=$((NTP_WAIT + 1))
+        done
+        kill "$NTP_PID" 2>/dev/null || true
+    fi
 
     OK=0
     START_TS=$(date +%s)
-    for attempt in 1 2 3 4; do
+    for attempt in 1 2 3 4 5 6; do
         NOW_TS=$(date +%s)
-        [ $((NOW_TS - START_TS)) -gt 90 ] && break
+        [ $((NOW_TS - START_TS)) -gt 150 ] && break
         http_fetch "$IMAGE_URL" "$TMP_PNG" 30
         if is_valid_png "$TMP_PNG"; then
             OK=1
             break
         fi
         rm -f "$TMP_PNG"
-        log_msg "online download attempt $attempt failed, retry in 6s..."
-        sleep 6
+        # 失败时如果无线链路掉了，顺手重连一次再试
+        if ! wifi_connected; then
+            log_msg "attempt $attempt: Wi-Fi link down, trying reconnect..."
+            wifi_reconnect || true
+        fi
+        log_msg "online download attempt $attempt failed, retry in 5s..."
+        sleep 5
     done
 
     RESULT=1
@@ -232,9 +308,14 @@ do_download() {
             rm -f "$DATA_DIR/last_fail_ts"
             RESULT=0
             log_msg "SUCCESS: online calendar updated for $(bj_date)"
+            # 若是被 RTC 唤醒后在屏保态更新的，立即全刷屏幕显示新图
+            refresh_screen_if_asleep "$TMP_PNG"
             # 顺便把离线图库补齐，以后断网也能每天轮换
             ensure_offline_pool || true
         fi
+    else
+        # 记录失败时 Wi-Fi 是否本来开着，worker 据此决定下次重试间隔（开着时 15 分钟，偷开时 2 小时）
+        echo "$WAS_ON" > "$DATA_DIR/last_fail_was_on"
     fi
     rm -f "$TMP_PNG"
 
