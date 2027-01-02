@@ -3,6 +3,9 @@
 # 图片固定下载地址（GitHub Pages；*.github.io 国内直连一般可用）
 IMAGE_URL="https://huangxiaoyao.github.io/kindle-calendar/today.png"
 
+# 真实联网探测地址（很小；Wi-Fi 标志可能是假连接，用一次真实 HTTP 请求判断网络是否通）
+PROBE_URL="https://huangxiaoyao.github.io/kindle-calendar/status.json"
+
 # Top 50 离线精选图库压缩包（断网时本地滚动用；联网时若本地不足 50 张会自动补齐）
 PACK_URL="https://huangxiaoyao.github.io/kindle-calendar/offline_top50.tar.gz"
 

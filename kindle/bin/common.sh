@@ -14,6 +14,9 @@ LOG_FILE="$DATA_DIR/worker.log"
 mkdir -p "$DATA_DIR" 2>/dev/null
 
 [ -f "$EXT_DIR/bin/config.sh" ] && . "$EXT_DIR/bin/config.sh"
+if [ -z "${PROBE_URL:-}" ] && [ -n "${IMAGE_URL:-}" ]; then
+    PROBE_URL="${IMAGE_URL%/*}/status.json"
+fi
 
 log_msg() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG_FILE" 2>/dev/null
@@ -73,17 +76,55 @@ wait_wifi_connected() {
     wifi_connected
 }
 
-# 让 Wi-Fi 真正恢复连接：先 wpa_cli reconnect，不行再关开一次（最终保持开启）
+# 真实联网探测：真正 HTTP 访问一次站点。休眠唤醒后 carrier/cmState 常是「假连接」，
+# 只有实测能通才算联网正常（探测地址默认取 IMAGE_URL 同目录下的 status.json，很小）
+net_probe() {
+    PURL="${1:-${PROBE_URL:-}}"
+    [ -n "$PURL" ] || return 1
+    PF="$DATA_DIR/.net_probe.tmp"
+    rm -f "$PF"
+    if command -v curl >/dev/null 2>&1; then
+        curl -k -s --connect-timeout 4 --max-time 6 -o "$PF" "$PURL" >/dev/null 2>&1 || true
+        if [ -s "$PF" ]; then rm -f "$PF"; return 0; fi
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -q -T 6 -t 1 --no-check-certificate -O "$PF" "$PURL" >/dev/null 2>&1 || true
+        if [ -s "$PF" ]; then rm -f "$PF"; return 0; fi
+    fi
+    rm -f "$PF"
+    return 1
+}
+
+# 等真实联网恢复，最多 $1 秒
+wait_net_ok() {
+    MAX="${1:-20}"
+    WAITED=0
+    while [ "$WAITED" -lt "$MAX" ]; do
+        net_probe && return 0
+        sleep 2
+        WAITED=$((WAITED + 2))
+    done
+    net_probe
+}
+
+# 诊断信息（写日志用）
+wifi_diag() {
+    echo "carrier=$(cat /sys/class/net/wlan0/carrier 2>/dev/null | tr -d '\r\n ') cmState=$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null | tr -d '\r\n ') powerd=$(lipc-get-prop com.lab126.powerd state 2>/dev/null | tr -d '\r\n ')"
+}
+
+# 让 Wi-Fi 真正可用：先 wpa_cli reconnect；仍不通就关开一次射频（休眠唤醒后开关标志是 1，
+# 但无线射频/链路可能实际没醒，必须彻底关开一次才会重新关联拿 IP）。结束时保持 Wi-Fi 开启。
 wifi_reconnect() {
     if command -v wpa_cli >/dev/null 2>&1; then
         wpa_cli -i wlan0 reconnect >/dev/null 2>&1 || true
     fi
-    wait_wifi_connected 10 && return 0
-    log_msg "wpa_cli reconnect failed, toggling Wi-Fi off/on..."
+    wait_net_ok 8 && return 0
+    log_msg "reconnect alone not enough ($(wifi_diag)), toggling Wi-Fi radio off/on..."
     set_wifi 0
-    sleep 3
+    sleep 2
     set_wifi 1
-    wait_wifi_connected 20
+    wait_wifi_connected 15 || true
+    wait_net_ok 15
 }
 
 # 检查文件是否为 PNG 且大小合理（>10KB）
@@ -205,18 +246,24 @@ apply_offline_card() {
 }
 
 # 通用下载到指定文件（curl / wget 双兜底，忽略自签名证书）
+# 结果码写入 LAST_HTTP_RC（curl/wget 的退出码，0=成功），便于日志排查
 http_fetch() {
     URL="$1"
     OUT="$2"
     MT="${3:-30}"
+    LAST_HTTP_RC=1
     rm -f "$OUT"
     if command -v curl >/dev/null 2>&1; then
         curl -k -L -s --connect-timeout 12 --max-time "$MT" -o "$OUT" "$URL"
+        LAST_HTTP_RC=$?
     fi
     if [ ! -s "$OUT" ] && command -v wget >/dev/null 2>&1; then
         wget -T 20 -t 1 --no-check-certificate -O "$OUT" "$URL" >/dev/null 2>&1 || \
             wget -T 20 -t 1 -O "$OUT" "$URL" --no-check-certificate >/dev/null 2>&1
+        LAST_HTTP_RC=$?
     fi
+    [ -s "$OUT" ] && [ "$LAST_HTTP_RC" != "0" ] && LAST_HTTP_RC=0
+    return 0
 }
 
 # 在 Wi-Fi 已开启的前提下，补齐离线 Top50 图库（本地不足 40 张时才下载）
@@ -259,13 +306,17 @@ do_download() {
         log_msg "stealth Wi-Fi ON..."
         set_wifi 1
         wait_wifi_connected 25 || log_msg "warn: Wi-Fi not connected yet after 25s"
-    else
-        # 开关开着不等于真连上：休眠唤醒后常见「开关是开但链路已断」，需要主动重连
-        if wifi_connected; then
-            log_msg "Wi-Fi already ON and connected"
-        else
-            log_msg "Wi-Fi switch is ON but link is down, reconnecting..."
+        if ! wait_net_ok 10; then
+            log_msg "stealth Wi-Fi shows ON but real probe failed ($(wifi_diag)), waking radio..."
             wifi_reconnect || true
+        fi
+    else
+        # 开关/链路标志开着不等于能上网：休眠唤醒后常见「标志全对但射频没醒」，必须真实探测
+        if wifi_connected && net_probe; then
+            log_msg "Wi-Fi already ON and connected (probe ok)"
+        else
+            log_msg "Wi-Fi ON but real probe failed ($(wifi_diag)), reconnecting/waking radio..."
+            wifi_reconnect || log_msg "warn: Wi-Fi still not usable after reconnect ($(wifi_diag))"
         fi
     fi
 
@@ -283,22 +334,23 @@ do_download() {
 
     OK=0
     START_TS=$(date +%s)
-    for attempt in 1 2 3 4 5 6; do
+    for attempt in 1 2 3 4 5; do
         NOW_TS=$(date +%s)
-        [ $((NOW_TS - START_TS)) -gt 150 ] && break
+        [ $((NOW_TS - START_TS)) -gt 240 ] && break
         http_fetch "$IMAGE_URL" "$TMP_PNG" 30
         if is_valid_png "$TMP_PNG"; then
             OK=1
             break
         fi
         rm -f "$TMP_PNG"
-        # 失败时如果无线链路掉了，顺手重连一次再试
-        if ! wifi_connected; then
-            log_msg "attempt $attempt: Wi-Fi link down, trying reconnect..."
+        # 失败时先判真实联网：不通就把无线射频重新唤醒一次，通了则只是对端/网络抖动
+        if ! net_probe; then
+            log_msg "attempt $attempt failed (curl_rc=${LAST_HTTP_RC:-?}, no real connectivity), re-enabling radio..."
             wifi_reconnect || true
+        else
+            log_msg "attempt $attempt failed (curl_rc=${LAST_HTTP_RC:-?}, net ok), retry in 3s..."
         fi
-        log_msg "online download attempt $attempt failed, retry in 5s..."
-        sleep 5
+        sleep 3
     done
 
     RESULT=1

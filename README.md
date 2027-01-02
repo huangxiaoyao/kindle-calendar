@@ -126,8 +126,8 @@
 
 - **一天唤醒次数**：正常情况下约 **1~2 次/天**（对比固定每小时醒要 24 次），大幅减少无为耗电。
 - **每次醒来做什么**：只做轻量本地检查（读日期文件）；只有确实需要更新时才下载，下载完立刻恢复原 Wi-Fi 状态并继续睡。
-- **下载预算**：一次在线尝试最多 6 轮、总计不超过 150 秒；`ntpdate` 校时放后台最多等 8 秒，避免卡住流程。
-- **Wi-Fi 假连接处理**：开关开着但实际没连上时，先 `wpa_cli -i wlan0 reconnect`，不行就关开一次 Wi-Fi；原本关着最后仍会关回去。
+- **下载预算**：一次在线尝试最多 5 轮、总计不超过 240 秒；`ntpdate` 校时放后台最多等 8 秒，避免卡住流程。
+- **Wi-Fi 假连接处理（实测关键）**：休眠唤醒后 `wirelessEnable=1`、`carrier=1`、`cmState=CONNECTED` 可能全是「标志在线、射频没醒」。新版不信任标志，改为**真实 HTTP 探测**（`PROBE_URL`，默认同目录 `status.json`）：探测不通先 `wpa_cli -i wlan0 reconnect`，仍不通就**关开一次无线射频**（`wirelessEnable 0→1`）并等真实联网恢复；原本关着的最后仍会关回去。
 
 ---
 
@@ -281,14 +281,15 @@ kindle-calendar/
 
 **Q2：屏幕提示 `Offline Top50 card applied.` 或 `Wi-Fi download failed.`？**
 - 说明在线图没拉下来，**但脚本已经自动给你换上了一张 Top 50 离线卡**，锁屏不会断档。
-- 常见原因：家里 Wi-Fi 刚开还没连上路由器、或 GitHub Pages 偶发网络波动。新版会等待连接（最多 25 秒）并在必要时自动重连，一次尝试最多 6 轮/150 秒；失败后若 Wi-Fi 原本开着 15 分钟就重试，偷开失败则 2 小时后重试。
+- 常见原因：家里 Wi-Fi 刚开还没连上路由器、或 GitHub Pages 偶发网络波动。新版会等待连接（最多 25 秒）并用真实 HTTP 探测连通性（探测不通会自动重连/关开射频一次），一次尝试最多 5 轮/240 秒；失败后若 Wi-Fi 原本开着 15 分钟就重试，偷开失败则 2 小时后重试。
 - 手动多点一次「立即联网更新今天」通常就能成功（手动点击不受限流影响）。
 
 **Q3：Wi-Fi 明明开着，为什么有时一整天都没自动更新？**
 旧版脚本有两个叠加原因（2027-01-01 已修复）：
 1. **休眠后没被定时唤醒**：Kindle 的 `powerd` 只接受在进入休眠前瞬间（`readyToSuspend` 事件状态）通过 `lipc-set-prop -i com.lab126.powerd rtcWakeup <秒>` 设置的闹钟；在设备醒着时提前设置会被休眠前覆盖，导致锁屏休眠后后台脚本一直冻结，只有你亲自点亮屏幕才会继续跑。
 2. **Wi-Fi 开关开着 ≠ 真的连上**：Kindle 休眠后会断开无线，唤醒后经常需要 `wpa_cli -i wlan0 reconnect` 或把 Wi-Fi 关开一次才能重连；旧版只检查了开关状态 `wirelessEnable=1` 就直接下载，自然超时失败。
-新版已改为：用 `lipc-wait-event` 监听 `readyToSuspend` 时设置 `rtcWakeup`、`wakeupFromSuspend` 唤醒后立即处理；下载前会检测真实链路（`/sys/class/net/wlan0/carrier` 或 `com.lab126.wifid cmState=CONNECTED`）并自动重连；轮询间隔也从 60 秒缩短到 5 秒。
+3. **标志在线 ≠ 真实能上网（2027-01-02 补充修复）**：即便 `wirelessEnable=1`、`carrier=1`、`cmState=CONNECTED` 全部满足，RTC 唤醒后无线射频可能实际没醒，curl 会瞬间失败（<1 秒，典型 DNS/路由不可达）；而等用户点亮屏幕设备处于 Active 状态后同一条链接 14 秒就下完。新版改为：**用真实 HTTP 探测（`PROBE_URL`）判断能否上网**，探测失败且标志在线时主动关开射频一次再试，不再被假连接骗过。日志里新增 `curl_rc=` 与 `carrier/cmState/powerd` 诊断信息。
+新版已改为：用 `lipc-wait-event` 监听 `readyToSuspend` 时设置 `rtcWakeup`、`wakeupFromSuspend` 唤醒后立即处理；下载前会检测真实连通性并自动重连；轮询间隔也从 60 秒缩短到 5 秒。
 
 **Q3-2：更新完成后，它还每小时醒来吗？会不会费电？**
 不会无谓醒来。新版会按需设 RTC 闹钟（`wake: readyToSuspend -> rtcWakeup=...`）：
